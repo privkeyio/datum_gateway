@@ -674,7 +674,7 @@ void *datum_gateway_template_thread(void *args) {
 		
 		if (!gbt) {
 			datum_blocktemplates_error = "Could not fetch new template!";
-			DLOG_DEBUG("Could not fetch new template from %s!", datum_config.bitcoind_rpcurl);
+			DLOG_ERROR("Could not fetch new template from %s!", datum_config.bitcoind_rpcurl);
 			sleep(1);
 			continue;
 		} else {
@@ -732,7 +732,7 @@ void *datum_gateway_template_thread(void *args) {
 						DLOG_DEBUG("Waiting on empty work send completion...");
 						if (empty_done_fd >= 0) {
 							struct pollfd pfd = { .fd = empty_done_fd, .events = POLLIN };
-							poll(&pfd, 1, 4000);
+							if (poll(&pfd, 1, 4000) == 0) DLOG_ERROR("Empty-done wait timed out after 4 s; empty sends did not complete");
 							uint64_t n;
 							while (read(empty_done_fd, &n, sizeof(n)) == (ssize_t)sizeof(n));
 						} else {
