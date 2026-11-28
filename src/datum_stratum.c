@@ -872,34 +872,42 @@ void send_error_to_client(T_DATUM_CLIENT_DATA *c, uint64_t id, char *e) {
 
 static inline void send_unknown_work_error(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[20,\"unknown-work\",null]");
+	DLOG_INFO("Local share reject: unknown-work from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_high_hash_error(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[23,\"high-hash\",null]");
+	DLOG_INFO("Local share reject: high-hash from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_stale(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[21,\"stale-work\",null]");
+	DLOG_INFO("Local share reject: stale-work from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_time_too_old(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[21,\"time-too-old\",null]");
+	DLOG_INFO("Local share reject: time-too-old from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_time_too_new(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[21,\"time-too-new\",null]");
+	DLOG_INFO("Local share reject: time-too-new from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_stale_block(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[21,\"stale-prevblk\",null]");
+	//Log line in caller to include job id.
 }
 
 static inline void send_rejected_hnotzero_error(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[23,\"H-not-zero\",null]");
+	DLOG_INFO("Local share reject: H-not-zero from %s id %" PRIu64, c->rem_host, id);
 }
 
 static inline void send_rejected_duplicate(T_DATUM_CLIENT_DATA *c, uint64_t id) {
 	send_error_to_client(c, id, "[22,\"duplicate\",null]");
+	DLOG_INFO("Local share reject: duplicate from %s id %" PRIu64, c->rem_host, id);
 }
 
 uint32_t get_new_session_id(T_DATUM_CLIENT_DATA *c) {
@@ -1402,6 +1410,7 @@ int client_mining_submit(T_DATUM_CLIENT_DATA *c, uint64_t id, json_t *params_obj
 	// network candidate before disclosure.
 	if (job->is_stale_prevblock) {
 		// share is from a stale job
+		DLOG_INFO("Local share reject: stale-prevblk job %d from %s id %" PRIu64, job->global_index, c->rem_host, id);
 		send_rejected_stale_block(c, id);
 		stratum_note_share(m, false, job_diff);
 		return 0;
