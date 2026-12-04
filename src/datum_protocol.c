@@ -1131,7 +1131,7 @@ int datum_protocol_abw_activation(int len, unsigned char *data) {
 		const bool first_abw = !datum_abw_active_assignment_id;
 		datum_abw_active_assignment_id = assignment_id;
 		memcpy(datum_abw_active_key_hash, assignment->key_hash, 32);
-		if (first_abw) datum_blocktemplates_notifynew(NULL, 0);
+		if (first_abw) datum_blocktemplates_notifynew(NULL, 0, "prime");
 		activated = true;
 	}
 	pthread_mutex_unlock(&datum_abw_mutex);
@@ -1154,7 +1154,7 @@ int datum_protocol_abw_assignment_notice(int len, unsigned char *data) {
 		const bool first_abw = !datum_abw_active_assignment_id;
 		datum_abw_active_assignment_id = assignment_id;
 		memcpy(datum_abw_active_key_hash, data + 3, 32);
-		if (first_abw) datum_blocktemplates_notifynew(NULL, 0);
+		if (first_abw) datum_blocktemplates_notifynew(NULL, 0, "prime");
 	}
 	pthread_mutex_unlock(&datum_abw_mutex);
 	if (!installed) {
@@ -1274,7 +1274,7 @@ int datum_protocol_abw_reveal(int len, unsigned char *data) {
 		const bool pool_ignored = datum_config.mining_abw_verify_all_shares_on_disclosure && !pool_handled;
 		if (datum_submitblock_trigger_owned(block_request, block_hash)) {
 			++submitted;
-			datum_blocktemplates_notifynew(block_hash, 0);
+			datum_blocktemplates_notifynew(block_hash, 0, "prime");
 			DLOG_WARN("DATUM server revealed a verified block key for candidate %s",
 				block_hash);
 		} else {
@@ -2258,6 +2258,7 @@ err:
 		DLOG_INFO("DATUM connection resumed with Prime ID %16.16"PRIx64,
 			datum_config.prime_id);
 		datum_protocol_replay_unanswered();
+		datum_blocktemplates_pool_unproven();
 	} else if (first_configuration && datum_requested_resume) {
 		DLOG_WARN("DATUM resume was declined; discarded queued shares from the old session");
 	}
@@ -2743,6 +2744,25 @@ int datum_protocol_share_response(const int len, unsigned char * const data) {
 			++datum_accepted_share_count;
 			datum_protocol_add_share_diff(&datum_accepted_share_diff, target_pot);
 			datum_last_accepted_share_tsms = datum_protocol_mainloop_tsms;
+			datum_blocktemplates_pool_proven();
+			/* job_id is a DATUM protocol job index (0-7). Resolve it the
+			 * same way parent fetch does: through datum_jobs under the
+			 * rwlock, matching server_job_id. During a hold the only pool
+			 * jobs on the tip are state 4 priority jobs, so accept those
+			 * as well as state 5. */
+			if (job_id < MAX_DATUM_PROTOCOL_JOBS) {
+				pthread_rwlock_rdlock(&datum_jobs_rwlock);
+				const T_DATUM_PROTOCOL_JOB *dj = &datum_jobs[job_id];
+				const T_DATUM_STRATUM_JOB *sj = dj->server_sjob;
+				bool match = sj && memcmp(sj->job_id, dj->server_job_id,
+				                          sizeof(dj->server_job_id)) == 0;
+				pthread_rwlock_unlock(&datum_jobs_rwlock);
+				if (match &&
+				    (sj->job_state == JOB_STATE_FULL_PRIORITY_WAIT_COINBASER || sj->job_state == JOB_STATE_FULL_NORMAL_WAIT_COINBASER) &&
+				    strcmp(datum_stratum_work_kind(sj), "pool") == 0 && datum_blocktemplates_release_hold(sj->prevhash_bin)) {
+					DLOG_INFO("EXPERIMENTAL RELEASE hold on normal-pool share accept, please report any rejected shares if they come after this, this is a rare event, unknown if this will work or cause problems.");
+				}
+			}
 			
 			break;
 		}
@@ -3006,7 +3026,8 @@ int datum_protocol_mining_cmd5(T_DATUM_PROTOCOL_HEADER *h, unsigned char *data) 
 		case 0xF9: {
 			// Server says we should check for a new block template immediately
 			DLOG_DEBUG("DATUM server blocknotify");
-			datum_blocktemplates_notifynew(NULL, 0);
+			datum_blocktemplates_notifynew(NULL, 0, "prime");
+			datum_blocktemplates_pool_proven();
 			return 1;
 			break;
 		}
