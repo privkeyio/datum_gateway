@@ -1631,7 +1631,7 @@ int datum_protocol_coinbaser_try_reuse(T_DATUM_STRATUM_JOB *s) {
 	return n;
 }
 
-void datum_protocol_coinbaser_save_good(T_DATUM_STRATUM_JOB *s, int n) {
+void datum_protocol_coinbaser_save_good(T_DATUM_STRATUM_JOB *s, int n, uint64_t session_generation) {
 	if (!s || n < 2) return;
 	pthread_mutex_lock(&datum_last_good_cb_mutex);
 	memcpy(datum_last_good_cb_outs, s->available_coinbase_outputs,
@@ -1640,7 +1640,7 @@ void datum_protocol_coinbaser_save_good(T_DATUM_STRATUM_JOB *s, int n) {
 	memcpy(datum_last_good_prevhash, s->prevhash_bin, 32);
 	datum_last_good_cb_value = s->coinbase_value;
 	datum_last_good_cb_id = s->datum_coinbaser_id;
-	datum_last_good_session = atomic_load(&datum_session_generation);
+	datum_last_good_session = session_generation;
 	datum_last_good_prime_id = datum_config.prime_id;
 	snprintf(datum_last_good_pool_pubkey, sizeof(datum_last_good_pool_pubkey), "%s", datum_config.datum_pool_pubkey);
 	datum_last_good_gen++;
@@ -1980,7 +1980,7 @@ int datum_protocol_coinbaser_take_late(unsigned char *prevhash_out) {
 		datum_last_req_unanswered = false;
 		datum_protocol_coinbaser_note_answer(datum_last_req_prevhash);
 		if (n >= 2) {
-			datum_protocol_coinbaser_save_good(&scratch, n);
+			datum_protocol_coinbaser_save_good(&scratch, n, datum_last_req_session);
 			if (prevhash_out) memcpy(prevhash_out, datum_last_req_prevhash, 32);
 			DLOG_INFO("Coinbaser: late answer applied (%d outs, value %" PRIu64 ")", n, datum_last_req_value);
 		} else {
@@ -2070,6 +2070,10 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 	}
 
 	for (;;) {
+		if (session_generation != atomic_load(&datum_session_generation)) {
+			pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
+			return 0;
+		}
 		if (datum_coinbaser_v2_response &&
 		    datum_coinbaser_v2_response_value[datum_coinbaser_v2_response_buf_idx] == value) {
 			datum_last_req_unanswered = false;
@@ -2122,10 +2126,12 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 	}
 
 	i = 0;
-	if ((datum_coinbaser_v2_response) && (datum_coinbaser_v2_response_value[datum_coinbaser_v2_response_buf_idx] == value)) {
+	if (session_generation == atomic_load(&datum_session_generation) &&
+	    (datum_coinbaser_v2_response) &&
+	    (datum_coinbaser_v2_response_value[datum_coinbaser_v2_response_buf_idx] == value)) {
 		i = datum_coinbaser_v2_parse(s, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
 		if (i >= 2) {
-			datum_protocol_coinbaser_save_good(s, i);
+			datum_protocol_coinbaser_save_good(s, i, session_generation);
 		}
 		datum_protocol_coinbaser_note_answer(s->prevhash_bin);
 	}
@@ -3736,6 +3742,7 @@ void *datum_protocol_client(void *args) {
 	atomic_store(&datum_pool_abw_scaled_reuse_ok, false);
 	pthread_mutex_unlock(&datum_protocol_send_buffer_lock);
 	pthread_mutex_unlock(&datum_protocol_sender_stage1_lock);
+	datum_prev_check_wake_fetch();
 	datum_protocol_bulk_reset();
 	atomic_store(&datum_protocol_bulk_enabled, false);
 	datum_state = 0;
