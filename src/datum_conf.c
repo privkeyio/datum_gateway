@@ -485,6 +485,7 @@ int datum_config_parse_value(const T_DATUM_CONFIG_ITEM *c, json_t *item) {
 	switch(c->var_type) {
 		case DATUM_CONF_INT: {
 			if (json_is_null(item)) {
+				if (c->ptr == &datum_config.coinbase_unique_id) datum_config.coinbase_unique_id_explicit = true; //for randomization feature.
 				*((int *)c->ptr) = 0; // set to zero if "NULL" ... probably not ideal, but better than failing
 				return 1;
 			}
@@ -492,6 +493,7 @@ int datum_config_parse_value(const T_DATUM_CONFIG_ITEM *c, json_t *item) {
 			const json_int_t value = json_integer_value(item);
 			if (value > INT_MAX || value < INT_MIN) return -1;
 			*((int *)c->ptr) = value;
+			if (c->ptr == &datum_config.coinbase_unique_id) datum_config.coinbase_unique_id_explicit = true; //for randomization feature.
 			return 1;
 		}
 		
