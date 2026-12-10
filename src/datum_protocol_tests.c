@@ -1068,7 +1068,7 @@ static void datum_coinbaser_reuse_test_save(T_DATUM_STRATUM_JOB *job, const unsi
 	job->available_coinbase_outputs[1].value_sats = value - value / 4;
 	job->available_coinbase_outputs[0].output_script_len = 22;
 	job->available_coinbase_outputs[1].output_script_len = 22;
-	datum_protocol_coinbaser_save_good(job, 2);
+	datum_protocol_coinbaser_save_good(job, 2, atomic_load(&datum_session_generation));
 }
 
 static void datum_coinbaser_reuse_pool_and_late_tests(void) {
@@ -1196,7 +1196,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	job.available_coinbase_outputs[0].value_sats = 100;
 	job.available_coinbase_outputs[0].output_script_len = 22;
 	job.coinbase_value = 100;
-	datum_protocol_coinbaser_save_good(&job, 1);
+	datum_protocol_coinbaser_save_good(&job, 1, atomic_load(&datum_session_generation));
 	datum_test(datum_protocol_coinbaser_try_reuse(&job) == 0);
 
 	job.available_coinbase_outputs_count = 3;
@@ -1207,7 +1207,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	}
 	memcpy(job.prevhash_bin, tip_a, 32);
 	job.coinbase_value = 3003;
-	datum_protocol_coinbaser_save_good(&job, 3);
+	datum_protocol_coinbaser_save_good(&job, 3, atomic_load(&datum_session_generation));
 
 	memset(job.available_coinbase_outputs, 0, sizeof(job.available_coinbase_outputs));
 	job.available_coinbase_outputs_count = 0;
@@ -1254,7 +1254,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	}
 	memcpy(job.prevhash_bin, tip_a, 32);
 	job.coinbase_value = 3003;
-	datum_protocol_coinbaser_save_good(&job, 3);
+	datum_protocol_coinbaser_save_good(&job, 3, atomic_load(&datum_session_generation));
 	datum_protocol_coinbaser_prev_record(tip_b, 1);
 	memcpy(job.prevhash_bin, tip_b, 32);
 	memset(job.available_coinbase_outputs, 0, sizeof(job.available_coinbase_outputs));
@@ -1295,7 +1295,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	job.available_coinbase_outputs_count = 2;
 	memcpy(job.prevhash_bin, tip_a, 32);
 	job.coinbase_value = 11000;
-	datum_protocol_coinbaser_save_good(&job, 2);
+	datum_protocol_coinbaser_save_good(&job, 2, atomic_load(&datum_session_generation));
 	datum_protocol_coinbaser_prev_record(tip_b, 1);
 	memcpy(job.prevhash_bin, tip_b, 32);
 	job.coinbase_value = 5000;
@@ -1309,7 +1309,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	job.available_coinbase_outputs_count = 3;
 	memcpy(job.prevhash_bin, tip_a, 32);
 	job.coinbase_value = 4000;
-	datum_protocol_coinbaser_save_good(&job, 3);
+	datum_protocol_coinbaser_save_good(&job, 3, atomic_load(&datum_session_generation));
 	datum_protocol_coinbaser_prev_record(tip_b, 1);
 	memcpy(job.prevhash_bin, tip_b, 32);
 	job.coinbase_value = 8000;
@@ -1326,7 +1326,7 @@ static void datum_coinbaser_reuse_same_tip_tests(void) {
 	job.available_coinbase_outputs_count = 2;
 	memcpy(job.prevhash_bin, tip_a, 32);
 	job.coinbase_value = 2001;
-	datum_protocol_coinbaser_save_good(&job, 2);
+	datum_protocol_coinbaser_save_good(&job, 2, atomic_load(&datum_session_generation));
 	datum_protocol_coinbaser_prev_record(tip_b, 1);
 	const int saved_pool_len = datum_config.override_mining_pool_scriptpubkey_len;
 	unsigned char saved_pool_script[sizeof(datum_config.override_mining_pool_scriptpubkey)];
@@ -2060,7 +2060,7 @@ static void datum_prev_test_save(T_DATUM_STRATUM_JOB *job, const unsigned char *
 		memset(&job->available_coinbase_outputs[o].output_script[2], fills[o], 20);
 	}
 	job->available_coinbase_outputs_count = n;
-	datum_protocol_coinbaser_save_good(job, n);
+	datum_protocol_coinbaser_save_good(job, n, atomic_load(&datum_session_generation));
 }
 
 typedef struct {
@@ -2204,6 +2204,137 @@ static int datum_prev_test_fetch(T_DATUM_STRATUM_JOB *job, bool answer, uint64_t
 }
 
 #define DATUM_PREV_TEST_UNREAD (-1)
+
+
+extern pthread_cond_t datum_protocol_coinbaser_fetch_cond;
+extern unsigned char *datum_coinbaser_v2_response;
+extern unsigned char datum_coinbaser_v2_response_buf_idx;
+extern uint64_t datum_coinbaser_v2_response_value[2];
+extern int datum_coinbaser_v2_response_len[2];
+
+typedef struct {
+	T_DATUM_STRATUM_JOB *job;
+	int result;
+} T_DATUM_COINBASER_SESSION_TEST;
+
+static void *datum_coinbaser_session_fetch(void *arg) {
+	T_DATUM_COINBASER_SESSION_TEST *test = arg;
+	test->result = datum_protocol_coinbaser_fetch(test->job);
+	return NULL;
+}
+
+/* In this fixture only fetch appends to the send buffer. It holds the fetch
+ * mutex from before enqueue until its wait. Publish the matching reply and,
+ * for the negative case, advance the generation before releasing that mutex. */
+static bool datum_coinbaser_session_post_reply(int previous_out, bool invalidate) {
+	const uint64_t start = current_time_millis();
+	while (current_time_millis() - start < 2000) {
+		pthread_mutex_lock(&datum_protocol_coinbaser_fetch_mutex);
+		if (server_out_buf > previous_out) {
+			const unsigned int idx = datum_coinbaser_v2_response_buf_idx;
+			datum_coinbaser_v2_response = datum_prev_test_resp + 12;
+			datum_coinbaser_v2_response_value[idx] = upk_u64le(datum_prev_test_resp, 0);
+			datum_coinbaser_v2_response_len[idx] = datum_prev_test_resp_len - 12;
+			if (invalidate) atomic_fetch_add(&datum_session_generation, 1);
+			pthread_cond_signal(&datum_protocol_coinbaser_fetch_cond);
+			pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
+			return true;
+		}
+		pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
+		usleep(1000);
+	}
+	return false;
+}
+
+static void datum_coinbaser_session_generation_test(bool invalidate) {
+	const uint64_t saved_gen = atomic_load(&datum_session_generation);
+	const int saved_active = atomic_load(&datum_protocol_client_active);
+	const bool saved_reuse = datum_config.datum_coinbaser_reuse;
+	const int saved_out = server_out_buf;
+	const uint32_t saved_key = sending_header_key;
+	unsigned char saved_nonce[sizeof(session_nonce_sender)];
+	memcpy(saved_nonce, session_nonce_sender, sizeof(saved_nonce));
+	const unsigned char fills[2] = {0x50, 0x51};
+	static T_DATUM_STRATUM_JOB job;
+	T_DATUM_COINBASER_SESSION_TEST test = { .job = &job };
+	pthread_t fetch;
+
+	memset(&job, 0, sizeof(job));
+	memset(job.prevhash_bin, 0xa5, 32);
+	job.coinbase_value = 310000000;
+	job.is_datum_job = true;
+
+	datum_config.datum_coinbaser_reuse = false;
+	datum_protocol_coinbaser_reuse_reset();
+	datum_test(!datum_protocol_coinbaser_have_saved());
+
+	atomic_store(&datum_protocol_client_active, 3);
+	datum_prev_test_answer(job.coinbase_value, fills, 2);
+
+	const uint64_t start = current_time_millis();
+	if (datum_test(pthread_create(&fetch, NULL, datum_coinbaser_session_fetch, &test) == 0)) {
+		datum_test(datum_coinbaser_session_post_reply(saved_out, invalidate));
+		if (!datum_test(pthread_join(fetch, NULL) == 0)) abort();
+		/* A timeout cannot satisfy the rejection assertions. */
+		datum_test(current_time_millis() - start < 5000);
+		datum_test(atomic_load(&datum_session_generation) == saved_gen + invalidate);
+		if (invalidate) {
+			datum_test(test.result == 0);
+			datum_test(job.available_coinbase_outputs_count == 0);
+			datum_test(job.datum_coinbaser_id == 0);
+			datum_test(!datum_protocol_coinbaser_have_saved());
+		} else {
+			datum_test(test.result == 2);
+			datum_test(job.available_coinbase_outputs_count == 2);
+			datum_test(job.datum_coinbaser_id == 4);
+			for (int i = 0; i < 2; i++) {
+				const T_DATUM_TXN_OUTPUT *output = &job.available_coinbase_outputs[i];
+				unsigned char script[22] = {0, 0x14};
+				memset(script + 2, fills[i], sizeof(script) - 2);
+				datum_test(output->value_sats == job.coinbase_value / 2);
+				datum_test(output->output_script_len == sizeof(script));
+				datum_test(memcmp(output->output_script, script, sizeof(script)) == 0);
+			}
+			datum_test(datum_protocol_coinbaser_have_saved());
+			datum_test(datum_protocol_coinbaser_exact_ready(&job));
+		}
+	}
+
+	/* The protocol suite has no connector. Restore its send state and clear
+	 * the borrowed reply before any other coinbaser fixture uses the slot. */
+	pthread_mutex_lock(&datum_protocol_coinbaser_fetch_mutex);
+	datum_coinbaser_v2_response = NULL;
+	pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
+	server_out_buf = saved_out;
+	sending_header_key = saved_key;
+	memcpy(session_nonce_sender, saved_nonce, sizeof(saved_nonce));
+	atomic_store(&datum_session_generation, saved_gen);
+	atomic_store(&datum_protocol_client_active, saved_active);
+	datum_config.datum_coinbaser_reuse = saved_reuse;
+	datum_protocol_coinbaser_reuse_reset();
+}
+
+static void datum_coinbaser_saved_generation_test(void) {
+	const uint64_t generation = atomic_load(&datum_session_generation);
+	const unsigned char tip[32] = {0xa5};
+	const unsigned char fills[2] = {0x50, 0x51};
+	static T_DATUM_STRATUM_JOB job;
+	datum_prev_test_save(&job, tip, fills, 2);
+	datum_test(datum_protocol_coinbaser_have_saved());
+
+	atomic_store(&datum_session_generation, generation + 1);
+	datum_test(!datum_protocol_coinbaser_have_saved());
+	datum_protocol_coinbaser_reuse_reset();
+	/* Model saving a reply after its request's session has ended. */
+	datum_protocol_coinbaser_save_good(&job, 2, generation);
+	datum_test(!datum_protocol_coinbaser_have_saved());
+	datum_test(!datum_protocol_coinbaser_exact_ready(&job));
+
+	atomic_store(&datum_session_generation, generation);
+	datum_test(datum_protocol_coinbaser_have_saved());
+	datum_test(datum_protocol_coinbaser_exact_ready(&job));
+	datum_protocol_coinbaser_reuse_reset();
+}
 
 static void datum_coinbaser_prev_block_fetch_tests(void) {
 	const bool saved_reuse = datum_config.datum_coinbaser_reuse;
@@ -2733,6 +2864,11 @@ static void datum_coinbaser_prev_block_tests(void) {
 }
 
 void datum_protocol_tests(void) {
+	if (datum_test(sodium_init() >= 0)) {
+		datum_coinbaser_session_generation_test(true);
+		datum_coinbaser_session_generation_test(false);
+	}
+	datum_coinbaser_saved_generation_test();
 	datum_protocol_hello_framing_offer_tests();
 	datum_protocol_receive_mode_tests();
 	datum_protocol_handshake_bounds_tests();
