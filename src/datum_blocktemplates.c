@@ -732,7 +732,14 @@ void *datum_gateway_template_thread(void *args) {
 						DLOG_DEBUG("Waiting on empty work send completion...");
 						if (empty_done_fd >= 0) {
 							struct pollfd pfd = { .fd = empty_done_fd, .events = POLLIN };
-							if (poll(&pfd, 1, 4000) == 0) DLOG_ERROR("Empty-done wait timed out after 4 s; empty sends did not complete");
+							uint64_t wait_end = monotonic_time_millis() + 4000;
+							int pr, left = 4000;
+							while ((pr = poll(&pfd, 1, left)) < 0 && errno == EINTR) {
+								uint64_t now = monotonic_time_millis();
+								if (now >= wait_end) { pr = 0; break; }
+								left = (int)(wait_end - now);
+							}
+							if (pr == 0) DLOG_ERROR("Empty-done wait timed out after 4 s; empty sends did not complete");
 							uint64_t n;
 							while (read(empty_done_fd, &n, sizeof(n)) == (ssize_t)sizeof(n));
 						} else {
