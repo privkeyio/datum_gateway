@@ -460,7 +460,10 @@ void * datum_logger_thread(void *ptr) {
 }
 
 void datum_logger_hup_signal(int signum) {
+	int saved_errno = errno;
 	log_reopen_signal = true;
+	datum_logger_wake();
+	errno = saved_errno;
 }
 
 int datum_logger_init(void) {
