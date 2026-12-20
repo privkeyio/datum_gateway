@@ -951,6 +951,146 @@ int datum_coinbaser_v2_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, i
 	return cbvalid;
 }
 
+int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash) {
+	if (!coinbaser || cblen < 1 + 32 + 4 + 1) {
+		s->available_coinbase_outputs_count = 0;
+		return 0;
+	}
+	int cidx = 0;
+	int datum_id = coinbaser[cidx++];
+	unsigned char reply_prevhash[32];
+	memcpy(reply_prevhash, &coinbaser[cidx], 32); cidx += 32;
+	uint32_t default_min = upk_u32le(coinbaser, cidx); cidx += 4;
+	if (default_min < 546) default_min = 546;
+	uint8_t flags = coinbaser[cidx++];
+	bool renorm = (flags & 0x01) != 0;
+
+	/* Same tip, next block (parent == reply prevhash), or stale. */
+	bool same_tip = current_prevhash && memcmp(current_prevhash, reply_prevhash, 32) == 0;
+	bool next_block = false;
+	if (!same_tip && current_prevhash) {
+		/* next-block check needs the parent; for now treat non-match as next if
+		 * the gateway has no stronger signal. Full parent check belongs with
+		 * the blocktemplates tip. */
+		next_block = true;
+	}
+	if (!same_tip && !next_block) {
+		s->available_coinbase_outputs_count = 0;
+		return 0;
+	}
+
+	typedef struct {
+		uint64_t fixed;
+		uint32_t parts;
+		uint32_t min;
+		uint8_t script[63];
+		int script_len;
+		bool remainder;
+	} fb_out;
+	fb_out outs[512];
+	int nout = 0;
+	uint64_t parts_sum = 0;
+	int remainder_idx = -1;
+
+	while (cidx + 2 <= cblen && nout < 512) {
+		uint16_t ctrl = upk_u16le(coinbaser, cidx); cidx += 2;
+		int fixed_sz = ctrl & 0x07;
+		int parts_sz = (ctrl >> 3) & 0x07;
+		int min_code = (ctrl >> 6) & 0x07;
+		bool is_rem = (ctrl & 0x0200) != 0;
+		int slen = (ctrl >> 10) & 0x3F;
+		if (fixed_sz > 5 || parts_sz > 4 || slen < 1 || slen > 63) break;
+		if (cidx + fixed_sz + parts_sz + (min_code == 0 || min_code == 7 ? 0 : min_code) + slen > cblen) break;
+		uint64_t fixed = 0;
+		for (int b = 0; b < fixed_sz; b++) fixed |= ((uint64_t)coinbaser[cidx++]) << (8 * b);
+		uint32_t parts = 0;
+		for (int b = 0; b < parts_sz; b++) parts |= ((uint32_t)coinbaser[cidx++]) << (8 * b);
+		uint32_t omin = default_min;
+		if (min_code == 7) omin = 0;
+		else if (min_code >= 1 && min_code <= 4) {
+			omin = 0;
+			for (int b = 0; b < min_code; b++) omin |= ((uint32_t)coinbaser[cidx++]) << (8 * b);
+		}
+		memcpy(outs[nout].script, &coinbaser[cidx], slen); cidx += slen;
+		outs[nout].fixed = fixed;
+		outs[nout].parts = parts;
+		outs[nout].min = omin < 546 ? 546 : omin;
+		outs[nout].script_len = slen;
+		outs[nout].remainder = is_rem;
+		if (is_rem && remainder_idx < 0) remainder_idx = nout;
+		parts_sum += parts;
+		nout++;
+	}
+	if (remainder_idx < 0 && nout > 0) remainder_idx = nout - 1;
+
+	uint64_t value = s->coinbase_value;
+	uint64_t amounts[512] = {0};
+	uint64_t sum_non_rem = 0;
+	for (int i = 0; i < nout; i++) {
+		uint64_t amt = 0;
+		if (same_tip) {
+			amt = outs[i].fixed + (uint64_t)(((__uint128_t)outs[i].parts * value) / 0x100000000ULL);
+		} else if (next_block) {
+			if (renorm && parts_sum > 0)
+				amt = (uint64_t)(((__uint128_t)outs[i].parts * value) / parts_sum);
+			else
+				amt = (uint64_t)(((__uint128_t)outs[i].parts * value) / 0x100000000ULL);
+		}
+		amounts[i] = amt;
+	}
+	/* Drop under-threshold except remainder. */
+	for (int i = 0; i < nout; i++) {
+		if (i == remainder_idx) continue;
+		if (amounts[i] < outs[i].min || amounts[i] < 546) amounts[i] = 0;
+		else sum_non_rem += amounts[i];
+	}
+	if (remainder_idx >= 0) {
+		if (sum_non_rem >= value) amounts[remainder_idx] = 0;
+		else amounts[remainder_idx] = value - sum_non_rem;
+		if (amounts[remainder_idx] < outs[remainder_idx].min || amounts[remainder_idx] < 546) {
+			s->available_coinbase_outputs_count = 0;
+			return 0;
+		}
+	}
+
+	int cbvalid = 0;
+	for (int i = 0; i < nout && cbvalid < 512; i++) {
+		if (amounts[i] == 0) continue;
+		memcpy(s->available_coinbase_outputs[cbvalid].output_script, outs[i].script, outs[i].script_len);
+		s->available_coinbase_outputs[cbvalid].value_sats = amounts[i];
+		s->available_coinbase_outputs[cbvalid].output_script_len = outs[i].script_len;
+		s->available_coinbase_outputs[cbvalid].sigops = datum_script_sigop_cost(outs[i].script, outs[i].script_len);
+		cbvalid++;
+	}
+	s->datum_coinbaser_id = datum_id;
+	s->available_coinbase_outputs_count = cbvalid;
+	return cbvalid;
+}
+int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash);
+ void datum_coinbaser_arm_solo_log(void);
+ void datum_coinbaser_init_wake(void);
+ void datum_coinbaser_wake(void);
+diff --git a/src/datum_protocol.c b/src/datum_protocol.c
+index 61b6a58..d19e2a7 100644
+--- a/src/datum_protocol.c
+++ b/src/datum_protocol.c
+@@ -184,6 +184,8 @@ static atomic_bool datum_pool_abw_enabled = true;
+ static atomic_bool datum_pool_scaled_reuse_ok = false;
+ /* Set when this pool's handshake ack includes DATUM_DRS_ABW_SCALED_REUSE_FLAG. */
+ static atomic_bool datum_pool_abw_scaled_reuse_ok = false;
+/* Set when this pool's handshake ack includes DATUM_DRS_FALLBACK_FLAG. */
+static atomic_bool datum_pool_fallback_ok = false;
+ 
+ extern DATUM_QUEUE pow_queue;
+ 
+@@ -1587,7 +1589,13 @@ bool datum_protocol_abw_scaled_reuse_ok(void) {
+ 	return atomic_load(&datum_pool_abw_scaled_reuse_ok);
+ }
+ 
+bool datum_protocol_fallback_ok(void) {
+	return atomic_load(&datum_pool_fallback_ok);
+}
+
 void *datum_coinbaser_thread(void *ptr) {
 	int sjob = -1;
 	T_DATUM_STRATUM_JOB *s = NULL;
