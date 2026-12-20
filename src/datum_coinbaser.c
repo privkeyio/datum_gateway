@@ -951,6 +951,163 @@ int datum_coinbaser_v2_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, i
 	return cbvalid;
 }
 
+int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash) {
+	if (!coinbaser || cblen < 1 + 32 + 4 + 1) {
+		s->available_coinbase_outputs_count = 0;
+		return 0;
+	}
+	int cidx = 0;
+	int datum_id = coinbaser[cidx++];
+	unsigned char reply_prevhash[32];
+	memcpy(reply_prevhash, &coinbaser[cidx], 32); cidx += 32;
+	uint32_t default_min = upk_u32le(coinbaser, cidx); cidx += 4;
+	if (default_min < 546) default_min = 546;
+	uint8_t flags = coinbaser[cidx++];
+	bool renorm = (flags & 0x01) != 0;
+
+	/* Same tip, next block (parent == reply prevhash), or stale. */
+	bool same_tip = current_prevhash && memcmp(current_prevhash, reply_prevhash, 32) == 0;
+	bool next_block = false;
+	if (!same_tip && current_prevhash) {
+		/* next-block check needs the parent; for now treat non-match as next if
+		 * the gateway has no stronger signal. Full parent check belongs with
+		 * the blocktemplates tip. */
+		next_block = true;
+	}
+	if (!same_tip && !next_block) {
+		s->available_coinbase_outputs_count = 0;
+		return 0;
+	}
+
+	typedef struct {
+		uint64_t fixed;
+		uint32_t parts;
+		uint32_t min;
+		uint8_t script[63];
+		int script_len;
+		bool remainder;
+	} fb_out;
+	fb_out outs[512];
+	int nout = 0;
+	uint64_t parts_sum = 0;
+	int remainder_idx = -1;
+
+	while (cidx + 2 <= cblen && nout < 512) {
+		uint16_t ctrl = upk_u16le(coinbaser, cidx); cidx += 2;
+		int fixed_sz = ctrl & 0x07;
+		int parts_sz = (ctrl >> 3) & 0x07;
+		int min_code = (ctrl >> 6) & 0x07;
+		bool is_rem = (ctrl & 0x0200) != 0;
+		int slen = (ctrl >> 10) & 0x3F;
+		if (fixed_sz > 5 || parts_sz > 4 || slen < 1 || slen > 63) break;
+		if (cidx + fixed_sz + parts_sz + (min_code == 0 || min_code == 7 ? 0 : min_code) + slen > cblen) break;
+		uint64_t fixed = 0;
+		for (int b = 0; b < fixed_sz; b++) fixed |= ((uint64_t)coinbaser[cidx++]) << (8 * b);
+		uint32_t parts = 0;
+		for (int b = 0; b < parts_sz; b++) parts |= ((uint32_t)coinbaser[cidx++]) << (8 * b);
+		uint32_t omin = default_min;
+		if (min_code == 7) omin = 0;
+		else if (min_code >= 1 && min_code <= 4) {
+			omin = 0;
+			for (int b = 0; b < min_code; b++) omin |= ((uint32_t)coinbaser[cidx++]) << (8 * b);
+		}
+		memcpy(outs[nout].script, &coinbaser[cidx], slen); cidx += slen;
+		outs[nout].fixed = fixed;
+		outs[nout].parts = parts;
+		outs[nout].min = omin < 546 ? 546 : omin;
+		outs[nout].script_len = slen;
+		outs[nout].remainder = is_rem;
+		if (is_rem && remainder_idx < 0) remainder_idx = nout;
+		parts_sum += parts;
+		nout++;
+	}
+	if (remainder_idx < 0 && nout > 0) remainder_idx = nout - 1;
+
+	uint64_t value = s->coinbase_value;
+	uint64_t amounts[512] = {0};
+	uint64_t sum_non_rem = 0;
+	for (int i = 0; i < nout; i++) {
+		uint64_t amt = 0;
+		if (same_tip) {
+			amt = outs[i].fixed + (uint64_t)(((__uint128_t)outs[i].parts * value) / 0x100000000ULL);
+		} else if (next_block) {
+			if (renorm && parts_sum > 0)
+				amt = (uint64_t)(((__uint128_t)outs[i].parts * value) / parts_sum);
+			else
+				amt = (uint64_t)(((__uint128_t)outs[i].parts * value) / 0x100000000ULL);
+		}
+		amounts[i] = amt;
+	}
+	/* Drop under-threshold except remainder. */
+	for (int i = 0; i < nout; i++) {
+		if (i == remainder_idx) continue;
+		if (amounts[i] < outs[i].min || amounts[i] < 546) amounts[i] = 0;
+		else sum_non_rem += amounts[i];
+	}
+	if (remainder_idx >= 0) {
+		if (sum_non_rem >= value) amounts[remainder_idx] = 0;
+		else amounts[remainder_idx] = value - sum_non_rem;
+		if (amounts[remainder_idx] < outs[remainder_idx].min || amounts[remainder_idx] < 546) {
+			s->available_coinbase_outputs_count = 0;
+			return 0;
+		}
+	}
+
+	int cbvalid = 0;
+	for (int i = 0; i < nout && cbvalid < 512; i++) {
+		if (amounts[i] == 0) continue;
+		memcpy(s->available_coinbase_outputs[cbvalid].output_script, outs[i].script, outs[i].script_len);
+		s->available_coinbase_outputs[cbvalid].value_sats = amounts[i];
+		s->available_coinbase_outputs[cbvalid].output_script_len = outs[i].script_len;
+		s->available_coinbase_outputs[cbvalid].sigops = datum_script_sigop_cost(outs[i].script, outs[i].script_len);
+		cbvalid++;
+	}
+	s->datum_coinbaser_id = datum_id;
+	s->available_coinbase_outputs_count = cbvalid;
+	return cbvalid;
+}
+
+
+/* Dual-fallback 0x11 with cutoff:
+ * header | list0 (prev was ours) | 0xFE 0xFE | list1 (prev was not) | 0xFE 0xFE | uint8 cutoff_percent
+ * cutoff_percent is the percentage of split outputs that must have been paid
+ * for the previous block to count as ours. Stored for the prev-block check. */
+static uint8_t datum_dual_fallback_cutoff = 50;
+
+uint8_t datum_coinbaser_dual_fallback_cutoff(void) {
+	return datum_dual_fallback_cutoff;
+}
+
+int datum_coinbaser_fallback_parse_dual(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash, bool prev_was_pool) {
+	if (!coinbaser || cblen < 4) return 0;
+	int header = 1 + 32 + 4 + 1;
+	if (cblen <= header + 2) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
+	int seps[2] = {-1, -1};
+	int found = 0;
+	for (int i = header; i + 1 < cblen && found < 2; i++) {
+		if (coinbaser[i] == 0xFE && coinbaser[i+1] == 0xFE) { seps[found++] = i; i++; }
+	}
+	if (found < 1) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
+	int list0_len = seps[0] - header;
+	int list1_off = seps[0] + 2;
+	int list1_end = (found >= 2) ? seps[1] : cblen;
+	int list1_len = list1_end - list1_off;
+	if (found >= 2 && seps[1] + 2 < cblen) {
+		datum_dual_fallback_cutoff = coinbaser[seps[1] + 2];
+		if (datum_dual_fallback_cutoff > 100) datum_dual_fallback_cutoff = 100;
+	}
+	const unsigned char *chosen = prev_was_pool ? &coinbaser[header] : &coinbaser[list1_off];
+	int chosen_len = prev_was_pool ? list0_len : list1_len;
+	if (chosen_len < 0) chosen_len = 0;
+	unsigned char *tmp = malloc((size_t)header + (size_t)chosen_len);
+	if (!tmp) return 0;
+	memcpy(tmp, coinbaser, (size_t)header);
+	if (chosen_len) memcpy(tmp + header, chosen, (size_t)chosen_len);
+	int n = datum_coinbaser_fallback_parse(s, tmp, header + chosen_len, current_prevhash);
+	free(tmp);
+	return n;
+}
+
 void *datum_coinbaser_thread(void *ptr) {
 	int sjob = -1;
 	T_DATUM_STRATUM_JOB *s = NULL;
