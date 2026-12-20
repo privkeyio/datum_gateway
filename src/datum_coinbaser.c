@@ -1066,29 +1066,46 @@ int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinba
 	s->available_coinbase_outputs_count = cbvalid;
 	return cbvalid;
 }
-int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash);
- void datum_coinbaser_arm_solo_log(void);
- void datum_coinbaser_init_wake(void);
- void datum_coinbaser_wake(void);
-diff --git a/src/datum_protocol.c b/src/datum_protocol.c
-index 61b6a58..d19e2a7 100644
---- a/src/datum_protocol.c
-++ b/src/datum_protocol.c
-@@ -184,6 +184,8 @@ static atomic_bool datum_pool_abw_enabled = true;
- static atomic_bool datum_pool_scaled_reuse_ok = false;
- /* Set when this pool's handshake ack includes DATUM_DRS_ABW_SCALED_REUSE_FLAG. */
- static atomic_bool datum_pool_abw_scaled_reuse_ok = false;
-/* Set when this pool's handshake ack includes DATUM_DRS_FALLBACK_FLAG. */
-static atomic_bool datum_pool_fallback_ok = false;
- 
- extern DATUM_QUEUE pow_queue;
- 
-@@ -1587,7 +1589,13 @@ bool datum_protocol_abw_scaled_reuse_ok(void) {
- 	return atomic_load(&datum_pool_abw_scaled_reuse_ok);
- }
- 
-bool datum_protocol_fallback_ok(void) {
-	return atomic_load(&datum_pool_fallback_ok);
+
+
+/* Dual-fallback 0x11 with cutoff:
+ * header | list0 (prev was ours) | 0xFE 0xFE | list1 (prev was not) | 0xFE 0xFE | uint8 cutoff_percent
+ * cutoff_percent is the percentage of split outputs that must have been paid
+ * for the previous block to count as ours. Stored for the prev-block check. */
+static uint8_t datum_dual_fallback_cutoff = 50;
+
+uint8_t datum_coinbaser_dual_fallback_cutoff(void) {
+	return datum_dual_fallback_cutoff;
+}
+
+int datum_coinbaser_fallback_parse_dual(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash, bool prev_was_pool) {
+	if (!coinbaser || cblen < 4) return 0;
+	int header = 1 + 32 + 4 + 1;
+	if (cblen <= header + 2) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
+	int seps[2] = {-1, -1};
+	int found = 0;
+	for (int i = header; i + 1 < cblen && found < 2; i++) {
+		if (coinbaser[i] == 0xFE && coinbaser[i+1] == 0xFE) { seps[found++] = i; i++; }
+	}
+	if (found < 1) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
+	int list0_len = seps[0] - header;
+	int list1_off = seps[0] + 2;
+	int list1_end = (found >= 2) ? seps[1] : cblen;
+	int list1_len = list1_end - list1_off;
+	if (found >= 2 && seps[1] + 2 < cblen) {
+		datum_dual_fallback_cutoff = coinbaser[seps[1] + 2];
+		if (datum_dual_fallback_cutoff > 100) datum_dual_fallback_cutoff = 100;
+	}
+	const unsigned char *chosen = prev_was_pool ? &coinbaser[header] : &coinbaser[list1_off];
+	int chosen_len = prev_was_pool ? list0_len : list1_len;
+	if (chosen_len < 0) chosen_len = 0;
+	unsigned char *tmp = malloc((size_t)header + (size_t)chosen_len);
+	if (!tmp) return 0;
+	memcpy(tmp, coinbaser, (size_t)header);
+	if (chosen_len) memcpy(tmp + header, chosen, (size_t)chosen_len);
+	int n = datum_coinbaser_fallback_parse(s, tmp, header + chosen_len, current_prevhash);
+	free(tmp);
+	return n;
 }
 
 void *datum_coinbaser_thread(void *ptr) {
