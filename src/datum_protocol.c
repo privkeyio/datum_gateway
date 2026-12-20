@@ -1990,10 +1990,14 @@ bool datum_protocol_coinbaser_check_prev_block(const unsigned char *tip) {
 			}
 		}
 	}
-	/* Dual-fallback: use the pool-sent cutoff percentage instead of hard majority. */
+	/* Dual-fallback (0x20 acked):
+	 * - split has pool script: pool block = paid the pool script AND matched >= cutoff
+	 * - split has no pool script: pool block = matched >= cutoff
+	 * Otherwise keep the existing majority / pool-script test. */
 	if (datum_protocol_dual_fallback_ok() && n > 0 && matched >= 0) {
 		uint8_t cutoff = datum_coinbaser_dual_fallback_cutoff();
-		pool_block = (matched * 100 / n) >= cutoff;
+		bool meets = (matched * 100 / n) >= cutoff;
+		pool_block = split_has_pool ? (paid_pool && meets) : meets;
 	} else {
 		pool_block = split_has_pool ? paid_pool : (matched > n / 2);
 	}
