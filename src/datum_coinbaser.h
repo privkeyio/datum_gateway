@@ -51,6 +51,14 @@ void generate_coinbase_txns_for_stratum_job(T_DATUM_STRATUM_JOB *s, bool empty_o
 void generate_base_coinbase_txns_for_stratum_job(T_DATUM_STRATUM_JOB *s, bool new_block);
 void generate_base_coinbase_txns_for_stratum_job_(T_DATUM_STRATUM_JOB *s, bool new_block, bool quiet);
 int datum_coinbaser_v2_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen);
+/* Parse the fallback 0x11 reply (fixed + parts). current_prevhash is the
+ * tip we are building for; the reply's prevhash decides same-tip vs next-
+ * block vs stale. Returns the output count, or 0 on unusable. */
+int datum_coinbaser_fallback_parse(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash);
+/* Dual-fallback variant. prev_was_pool selects the matching list. */
+int datum_coinbaser_fallback_parse_dual(T_DATUM_STRATUM_JOB *s, unsigned char *coinbaser, int cblen, const unsigned char *current_prevhash, bool prev_was_pool);
+/* Percentage cutoff last received from a dual-fallback reply (default 50). */
+uint8_t datum_coinbaser_dual_fallback_cutoff(void);
 void datum_coinbaser_arm_solo_log(void);
 void datum_coinbaser_init_wake(void);
 void datum_coinbaser_wake(void);

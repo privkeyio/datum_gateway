@@ -70,6 +70,14 @@
 /* Offered only when coinbaser_reuse and coinbaser_reuse_abw are both on.
  * A 0x08 ack is ignored unless 0x04 is acked too. */
 #define DATUM_DRS_ABW_SCALED_REUSE_FLAG 0x08
+/* Offered always. The pool acks it to switch 0x11 to the fallback reply
+ * format (fixed + parts). When acked, 0x10 wins over 0x04 and stretch is
+ * not used. */
+#define DATUM_DRS_FALLBACK_FLAG 0x10
+/* Offered with fallback. The pool acks it to send two output lists in the
+ * 0x11 reply: one for "previous block was ours", one for "previous was not".
+ * The gateway selects using the prev-block check and a pool cutoff. */
+#define DATUM_DRS_DUAL_FALLBACK_FLAG 0x20
 
 // Protocol command 6 carries sequential DBF1 fragments. Only one small
 // fragment is admitted after the primary send queue drains.
@@ -159,6 +167,10 @@ bool datum_protocol_coinbaser_exact_ready(const void *job);
 bool datum_protocol_scaled_reuse_ok(void);
 /* Pool acked DATUM_DRS_ABW_SCALED_REUSE_FLAG. ABW stretch checks this. */
 bool datum_protocol_abw_scaled_reuse_ok(void);
+/* Pool acked DATUM_DRS_FALLBACK_FLAG. Stretch is suppressed. */
+bool datum_protocol_fallback_ok(void);
+/* Pool acked DATUM_DRS_DUAL_FALLBACK_FLAG. */
+bool datum_protocol_dual_fallback_ok(void);
 /* coinbaser_reuse on and the pool acked. Every reuse path checks this; with no ack the gateway behaves as reuse off. */
 bool datum_protocol_coinbaser_reuse_active(void);
 int datum_protocol_coinbaser_prev_solo(const unsigned char *tip);
